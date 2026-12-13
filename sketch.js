@@ -1,5 +1,16 @@
+const SERVER_URL = 'https://cfchen58.synology.me:3443'; // 老師的全班共用多人連線伺服器
 const sketch = (p) => { // 建立使用 p5.js 實例模式的互動草圖
 let scene; // 儲存 Three.js 場景控制器
+let mpStatus = 'offline'; // 記錄多人連線狀態
+let mpStatusText = '尚未連線'; // 記錄多人連線狀態說明
+let mpPlayers = []; // 儲存同房間所有玩家資料
+let mpChatLog = []; // 儲存最近的聊天與系統訊息
+let mpLastProgress = -1; // 記錄上次回報的答對題數，避免重複送出
+let mpLastAppearanceSent = 0; // 記錄上次廣播外觀的時間（毫秒）
+const remoteAvatars = new Map(); // 其他玩家編號 → 3D 角色資料
+const remoteAppearances = new Map(); // 其他玩家編號 → 外觀設定
+const LOOK_SHIRTS = [0xe2557a, 0x1d7de2, 0xf08fb5, 0xf2b705, 0x8a5bd6, 0xf4f4f4]; // 對應伺服器 look 0～5 的預設上衣顏色
+const mpWrongStamps = new Set(); // 記錄曾經答錯過的集章編號，用來計算第一次就答對的題數
 let width = 0; // 儲存 p5.js 畫布的目前寬度
 let height = 0; // 儲存 p5.js 畫布的目前高度
 let drawingContext; // 儲存 p5.js 畫布的 2D 繪圖內容
@@ -52,7 +63,175 @@ function setup() { // 初始化 p5.js 實例畫布與 Three.js 場景
   window.addEventListener('blur', handlePointerUp); // 視窗失焦時停止攝影機拖曳
   window.addEventListener('blur', clearPressedDirections); // 視窗失焦時清除方向鍵狀態
   document.getElementById('player-form').addEventListener('submit', handlePlayerForm); // 接收玩家角色設定表單
+  setupMultiplayer(); // 連線到老師的多人伺服器
 } // 結束初始化程序
+function setupMultiplayer() { // 依照老師的 MP API 建立多人連線
+  if (typeof MP === 'undefined') { // 確認 index.html 已載入伺服器上的 mp.js
+    mpStatus = 'error'; // 標記無法使用多人連線
+    mpStatusText = '找不到 MP（請確認 index.html 有載入 mp.js）'; // 顯示缺少 mp.js 的提示
+    console.error('MP 未定義：請在 index.html 加入 <script src="' + SERVER_URL + '/mp.js"></script>'); // 在主控台提示修正方式
+    return; // 沒有 MP 時不繼續連線
+  } // 結束 MP 存在檢查
+  MP.on('status', (status, message) => { mpStatus = status; mpStatusText = message || status; }); // 更新連線狀態
+  MP.on('welcome', (info) => { mpStatusText = `已連上（房間：${info.room}）`; mpLastProgress = -1; }); // 加入成功後重新回報進度
+  MP.on('players', (list) => { // 收到同房間玩家清單
+    mpPlayers = list; // 更新玩家清單供介面顯示
+    syncRemoteAvatars(list.filter((player) => !player.me)); // 在 3D 島上建立、更新或移除其他玩家
+  }); // 結束玩家清單處理
+  MP.onMessage('appearance', (data, from) => { // 收到其他玩家廣播的外觀設定
+    if (!data || typeof data !== 'object') { // 確認外觀資料格式正確
+      return; // 忽略格式錯誤的資料
+    } // 結束外觀資料檢查
+    const fromId = from && typeof from === 'object' ? from.id : from; // 取得送出外觀的玩家編號
+    remoteAppearances.set(fromId, data); // 記錄該玩家的外觀
+    const avatar = remoteAvatars.get(fromId); // 取得該玩家目前的 3D 角色
+    if (avatar) { // 確認角色已建立
+      rebuildRemoteAvatar(avatar, data); // 依新外觀重建角色
+    } // 結束角色外觀更新
+  }); // 結束外觀訊息處理
+  MP.on('welcome', () => { mpLastAppearanceSent = 0; }); // 加入房間後立刻廣播自己的外觀
+  MP.on('chat', (message) => { // 收到聊天或系統訊息
+    mpChatLog.push(message); // 加入訊息紀錄
+    mpChatLog = mpChatLog.slice(-4); // 只保留最近四則訊息
+  }); // 結束聊天處理
+  const nickname = document.getElementById('player-nickname').value.trim() || '玩家'; // 讀取表單上的暱稱
+  MP.connect(SERVER_URL, { name: nickname, look: 0, room: '' }); // room 留空＝自動用 GitHub 帳號當房間
+} // 結束多人連線設定
+function defaultAppearance(look) { // 依伺服器 look 編號產生預設外觀
+  return { shirtColor: LOOK_SHIRTS[Math.abs(look || 0) % LOOK_SHIRTS.length], hairColor: 0x402a21, skinColor: 0xf0bd8e, pantsColor: 0x354c68, wearHat: false, hatColor: 0xffc400, carryBackpack: false, backpackColor: 0x2864b4, hasPet: false, petColor: 0xc48145 }; // 回傳簡單的預設外觀
+} // 結束預設外觀
+function sanitizeAppearance(data, look) { // 整理其他玩家送來的外觀，避免錯誤資料造成當機
+  const base = defaultAppearance(look); // 以預設外觀為基礎
+  const color = (value, fallback) => Number.isInteger(value) && value >= 0 && value <= 0xffffff ? value : fallback; // 只接受有效的 RGB 整數
+  if (!data) { // 沒有收到外觀時
+    return base; // 使用預設外觀
+  } // 結束外觀存在檢查
+  return Object.assign(base, { shirtColor: color(data.shirtColor, base.shirtColor), hairColor: color(data.hairColor, base.hairColor), wearHat: Boolean(data.wearHat), carryBackpack: Boolean(data.carryBackpack), hasPet: Boolean(data.hasPet) }); // 合併有效的外觀欄位
+} // 結束外觀整理
+function getMyAppearance() { // 讀取自己目前的角色外觀
+  const options = scene.player.options; // 取得場景中玩家的外觀設定
+  return { shirtColor: options.shirtColor, hairColor: options.hairColor, wearHat: options.wearHat, carryBackpack: options.carryBackpack, hasPet: options.hasPet }; // 只傳送需要的欄位
+} // 結束外觀讀取
+function createRemoteGroup(appearance, name) { // 建立其他玩家的 3D 角色與頭頂暱稱
+  const group = scene.createPerson(appearance); // 使用場景原本的人物建立函式
+  const label = scene.createNameLabel(name); // 使用場景原本的暱稱標籤
+  group.add(label); // 將暱稱放在頭頂
+  scene.scene.add(group); // 加入 3D 場景
+  return { group: group, label: label }; // 回傳角色與標籤
+} // 結束其他玩家角色建立
+function rebuildRemoteAvatar(avatar, data) { // 依新外觀或新暱稱重建其他玩家角色
+  const previous = avatar.group; // 暫存舊角色
+  const created = createRemoteGroup(sanitizeAppearance(data, avatar.look), avatar.name); // 建立新角色
+  created.group.position.copy(previous.position); // 保留目前位置
+  created.group.rotation.copy(previous.rotation); // 保留目前面向
+  scene.scene.remove(previous); // 移除舊角色
+  avatar.group = created.group; // 更新角色參照
+  avatar.label = created.label; // 更新暱稱標籤參照
+} // 結束其他玩家角色重建
+function syncRemoteAvatars(list) { // 依伺服器清單同步其他玩家角色
+  if (!scene) { // 確認場景已建立
+    return; // 場景尚未建立時略過
+  } // 結束場景檢查
+  const seen = new Set(); // 記錄這次清單中出現的玩家
+  for (const player of list) { // 逐一處理其他玩家
+    seen.add(player.id); // 標記此玩家仍在房間
+    let avatar = remoteAvatars.get(player.id); // 取得既有角色
+    if (!avatar) { // 新加入的玩家
+      const created = createRemoteGroup(sanitizeAppearance(remoteAppearances.get(player.id), player.look), player.name); // 建立新角色
+      created.group.position.set(player.x, 0.515, player.z); // 直接放到目前位置
+      avatar = { group: created.group, label: created.label, name: player.name, look: player.look, x: player.x, z: player.z, r: player.r, lastMoveAt: 0 }; // 建立角色資料
+      remoteAvatars.set(player.id, avatar); // 記錄角色
+    } // 結束新玩家處理
+    if (avatar.name !== player.name) { // 玩家換了暱稱
+      avatar.name = player.name; // 更新暱稱
+      rebuildRemoteAvatar(avatar, remoteAppearances.get(player.id)); // 重建角色以更新頭頂文字
+    } // 結束暱稱更新
+    if (avatar.x !== player.x || avatar.z !== player.z) { // 位置有變化
+      avatar.lastMoveAt = performance.now(); // 記錄最後移動時間以播放走路動畫
+    } // 結束位置變化檢查
+    avatar.x = player.x; // 更新目標水平位置
+    avatar.z = player.z; // 更新目標深度位置
+    avatar.r = player.r; // 更新目標面向
+  } // 結束其他玩家處理
+  for (const [id, avatar] of remoteAvatars) { // 檢查已離開的玩家
+    if (!seen.has(id)) { // 玩家已不在清單中
+      scene.scene.remove(avatar.group); // 從場景移除角色
+      remoteAvatars.delete(id); // 刪除角色資料
+      remoteAppearances.delete(id); // 刪除外觀資料
+    } // 結束離開玩家處理
+  } // 結束離開檢查
+} // 結束其他玩家同步
+function updateRemoteAvatars(deltaSeconds) { // 每個影格平滑移動其他玩家並播放走路動畫
+  const blend = 1 - Math.exp(-12 * Math.min(deltaSeconds, 0.1)); // 計算平滑插值比例
+  const now = performance.now(); // 取得目前時間
+  for (const avatar of remoteAvatars.values()) { // 逐一更新其他玩家
+    const group = avatar.group; // 取得角色模型
+    group.position.x += (avatar.x - group.position.x) * blend; // 平滑靠近目標水平位置
+    group.position.z += (avatar.z - group.position.z) * blend; // 平滑靠近目標深度位置
+    group.position.y = 0.515; // 讓雙腳貼齊地面
+    const turn = Math.atan2(Math.sin(avatar.r - group.rotation.y), Math.cos(avatar.r - group.rotation.y)); // 計算最短轉向角度
+    group.rotation.y += turn * blend; // 平滑轉向
+    scene.animatePerson(group, scene.clock * 8, now - avatar.lastMoveAt < 250); // 最近有移動就播放走路動畫
+  } // 結束其他玩家更新
+} // 結束其他玩家動畫
+function getMyPose() { // 取得自己角色的位置與面向，供 MP.move 回報
+  if (typeof scene.getPlayerPose === 'function') { // 優先使用場景提供的位置函式
+    return scene.getPlayerPose(); // 回傳 { x, z, r }
+  } // 結束位置函式檢查
+  const body = scene.player && (scene.player.group || scene.player.mesh || scene.player); // 嘗試取得玩家角色的 3D 物件
+  if (body && body.position) { // 確認角色物件有位置資料
+    const facing = body.rotation ? body.rotation.y : 0; // 取得角色面向
+    return { x: body.position.x, z: body.position.z, r: Math.atan2(Math.sin(facing), Math.cos(facing)) }; // 回傳地面座標與 -π～π 的面向
+  } // 結束角色物件檢查
+  return null; // 找不到玩家位置時不回報
+} // 結束玩家位置取得
+function updateMultiplayer() { // 每個影格回報自己的位置與答題進度
+  if (typeof MP === 'undefined' || !MP.joined) { // 確認已成功加入房間
+    return; // 尚未連線時不回報
+  } // 結束連線狀態檢查
+  if (Date.now() - mpLastAppearanceSent > 3000) { // 每 3 秒廣播一次外觀，讓新加入的人也看得到
+    MP.send('appearance', getMyAppearance()); // 傳送自己的外觀設定
+    mpLastAppearanceSent = Date.now(); // 記錄廣播時間
+  } // 結束外觀廣播
+  const pose = getMyPose(); // 取得自己的位置
+  if (pose) { // 確認有取得位置
+    MP.move(pose.x, pose.z, pose.r || 0); // 回報位置（mp.js 會自動節流）
+  } // 結束位置回報
+  for (const stamp of scene.stamps) { // 逐一檢查是否曾經答錯
+    if (stamp.answerFeedback === 'wrong') { // 這一題出現過答錯狀態
+      mpWrongStamps.add(stamp.id); // 記錄這題不是第一次就答對
+    } // 結束答錯記錄
+  } // 結束答錯檢查
+  const collected = scene.stamps.filter((stamp) => stamp.collected); // 取得已答對的題目
+  if (collected.length !== mpLastProgress) { // 答對題數有變化時才回報
+    const firstTry = collected.filter((stamp) => !mpWrongStamps.has(stamp.id)).length; // 計算第一次就答對的題數
+    MP.progress(collected.length, firstTry); // 回報答對題數與第一次答對題數
+    mpLastProgress = collected.length; // 記錄已回報的題數
+  } // 結束進度回報
+} // 結束多人狀態更新
+function drawMultiplayerPanel() { // 在右下角顯示連線狀態與同房間玩家
+  const lines = mpPlayers.map((player) => `${player.me ? '★ ' : ''}${player.name}　${player.n} 題${player.done ? ' ✓' : ''}`); // 組合每位玩家的進度文字
+  const chatLines = mpChatLog.map((message) => message.sys ? `〔${message.text}〕` : `${message.name}：${message.text}`); // 組合最近聊天訊息
+  const panelWidth = Math.min(230, width - 24); // 依畫面寬度限制面板寬度
+  const panelHeight = 34 + (lines.length + chatLines.length) * 17; // 依內容行數計算面板高度
+  const panelX = width - panelWidth - 12; // 將面板靠齊畫面右側
+  const panelY = 60; // 放在完成訊息下方
+  const colors = { online: '#168a46', connecting: '#e87513', offline: '#9aabb0', error: '#d43e3e' }; // 各連線狀態的顏色
+  push(); // 暫存繪圖樣式
+  noStroke(); // 移除面板外框
+  fill(255, 235); // 設定半透明白色底
+  rect(panelX, panelY, panelWidth, panelHeight, 10); // 繪製多人面板
+  textAlign(LEFT, CENTER); // 文字靠左
+  textStyle(BOLD); // 標題粗體
+  textSize(12); // 標題字體大小
+  fill(colors[mpStatus] || '#62747b'); // 依狀態設定顏色
+  text(`● ${mpStatusText}`, panelX + 10, panelY + 16, panelWidth - 20); // 顯示連線狀態
+  textStyle(NORMAL); // 內容一般字重
+  textSize(11); // 內容字體大小
+  fill('#203c46'); // 內容文字顏色
+  [...lines, ...chatLines].forEach((line, index) => text(line, panelX + 10, panelY + 34 + index * 17)); // 逐行顯示玩家與聊天
+  pop(); // 還原繪圖樣式
+} // 結束多人面板繪製
 function draw() { // 每個動畫影格更新並繪製 3D 場景
   width = p.width; // 同步目前 p5.js 畫布寬度供介面排版使用
   height = p.height; // 同步目前 p5.js 畫布高度供介面排版使用
@@ -61,8 +240,11 @@ function draw() { // 每個動畫影格更新並繪製 3D 場景
   if (scene) { // 確認 3D 場景已完成初始化
     updateKeyboardMovement(p.deltaTime / 1000); // 依方向鍵推進玩家角色
     scene.update(p.deltaTime / 1000); // 使用秒數更新人物、鏡頭與腳踏車動畫
+    updateRemoteAvatars(p.deltaTime / 1000); // 平滑移動其他玩家的 3D 角色
     scene.render(); // 繪製目前的 3D 場景
+    updateMultiplayer(); // 回報自己的位置與答題進度給伺服器
     drawStampInterface(); // 繪製集章標籤、進度與地點說明
+    drawMultiplayerPanel(); // 顯示連線狀態與同房間玩家
   } // 結束場景初始化檢查
 } // 結束動畫影格程序
 function drawStampInterface() { // 使用 p5.js 繪製所有集章操作介面
@@ -335,6 +517,11 @@ function readColorInput(id) { // 將顏色選擇器的十六進位色碼轉成�
 function handlePlayerForm(event) { // 套用暱稱與玩家角色外觀設定
   event.preventDefault(); // 避免表單提交時重新載入頁面
   scene.configurePlayer(document.getElementById('player-nickname').value, { shirtColor: readColorInput('shirt-color'), hairColor: readColorInput('hair-color'), wearHat: document.getElementById('wear-hat').checked, hatColor: 0xffc400, carryBackpack: document.getElementById('carry-backpack').checked, backpackColor: 0x2864b4, hasPet: document.getElementById('has-pet').checked, petColor: 0xc48145, pantsColor: 0x354c68 }); // 將表單設定套用至玩家角色
+  const nickname = document.getElementById('player-nickname').value.trim(); // 讀取新的暱稱
+  if (nickname && typeof MP !== 'undefined' && nickname !== MP._opt.name) { // 暱稱有變更時才通知伺服器
+    MP.rename(nickname); // 以新暱稱重新加入房間
+  } // 結束暱稱同步
+  mpLastAppearanceSent = 0; // 外觀改變後下一個影格立刻廣播
 } // 結束玩家角色表單處理
 function handlePointerDown(event) { // 左鍵按下時開始拖曳攝影機
   if (!scene || event.button !== 0 || !scene.renderer.domElement.contains(event.target)) { // 忽略介面操作、未初始化場景或非左鍵操作
