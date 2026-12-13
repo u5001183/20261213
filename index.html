@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>浮島公園 3D 場景</title>
+
+    <link rel="stylesheet" type="text/css" href="style.css">
+
+    <script src="libraries/p5.min.js"></script>
+    <script src="libraries/p5.sound.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="scene.js"></script>
+  </head>
+
+  <body>
+    <aside id="player-panel" aria-label="玩家角色設定">
+      <h1>玩家角色</h1>
+      <form id="player-form">
+        <label class="text-field" for="player-nickname">玩家暱稱
+          <input id="player-nickname" name="nickname" type="text" maxlength="14" value="小島玩家" autocomplete="nickname">
+        </label>
+        <label class="color-field" for="shirt-color">上衣顏色
+          <input id="shirt-color" name="shirtColor" type="color" value="#1d7de2">
+        </label>
+        <label class="color-field" for="hair-color">頭髮顏色
+          <input id="hair-color" name="hairColor" type="color" value="#402a21">
+        </label>
+        <div class="check-fields">
+          <label><input id="wear-hat" name="wearHat" type="checkbox" checked> 戴帽子</label>
+          <label><input id="carry-backpack" name="carryBackpack" type="checkbox" checked> 背背包</label>
+          <label><input id="has-pet" name="hasPet" type="checkbox"> 帶著寵物</label>
+        </div>
+        <button type="submit">套用角色設定</button>
+      </form>
+      <p>點擊島面或橋面移動角色；按住左鍵拖曳可旋轉視角。</p>
+    </aside>
+    <script src="sketch.js"></script>
+  </body>
+</html>
